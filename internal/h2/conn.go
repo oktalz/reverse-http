@@ -156,10 +156,11 @@ func New(rwc net.Conn, maxConcurrentStreams uint32) (*Conn, error) {
 	if maxConcurrentStreams == 0 {
 		maxConcurrentStreams = DefaultMaxConcurrentStreams
 	}
-	if err := framer.WriteSettings(
+	err := framer.WriteSettings(
 		http2.Setting{ID: http2.SettingMaxConcurrentStreams, Val: maxConcurrentStreams},
 		http2.Setting{ID: http2.SettingMaxHeaderListSize, Val: MaxHeaderListSize},
-	); err != nil {
+	)
+	if err != nil {
 		return nil, err
 	}
 

@@ -53,12 +53,13 @@ func BenchmarkRoundTripMinimal(b *testing.B) {
 			":authority", "example.com",
 			":path", "/",
 		)
-		if err := peer.framer.WriteHeaders(http2.HeadersFrameParam{
+		err := peer.framer.WriteHeaders(http2.HeadersFrameParam{
 			StreamID:      streamID,
 			BlockFragment: block,
 			EndHeaders:    true,
 			EndStream:     true,
-		}); err != nil {
+		})
+		if err != nil {
 			b.Fatalf("write HEADERS: %v", err)
 		}
 		drainResponse(b, peer, streamID)
@@ -97,12 +98,13 @@ func BenchmarkRoundTripHeaders(b *testing.B) {
 			"accept-encoding", "gzip",
 			"x-request-id", "abc123",
 		)
-		if err := peer.framer.WriteHeaders(http2.HeadersFrameParam{
+		err := peer.framer.WriteHeaders(http2.HeadersFrameParam{
 			StreamID:      streamID,
 			BlockFragment: block,
 			EndHeaders:    true,
 			EndStream:     true,
-		}); err != nil {
+		})
+		if err != nil {
 			b.Fatalf("write HEADERS: %v", err)
 		}
 		drainResponse(b, peer, streamID)
@@ -135,12 +137,13 @@ func BenchmarkRoundTripWithBody(b *testing.B) {
 			":path", "/ingest",
 			"content-type", "application/octet-stream",
 		)
-		if err := peer.framer.WriteHeaders(http2.HeadersFrameParam{
+		err := peer.framer.WriteHeaders(http2.HeadersFrameParam{
 			StreamID:      streamID,
 			BlockFragment: block,
 			EndHeaders:    true,
 			EndStream:     false,
-		}); err != nil {
+		})
+		if err != nil {
 			b.Fatalf("write HEADERS: %v", err)
 		}
 		if err := peer.framer.WriteData(streamID, true, body); err != nil {
@@ -192,12 +195,13 @@ func BenchmarkConcurrentResponses(b *testing.B) {
 						":authority", "example.com",
 						":path", "/",
 					)
-					if err := peer.framer.WriteHeaders(http2.HeadersFrameParam{
+					err := peer.framer.WriteHeaders(http2.HeadersFrameParam{
 						StreamID:      streamID,
 						BlockFragment: block,
 						EndHeaders:    true,
 						EndStream:     true,
-					}); err != nil {
+					})
+					if err != nil {
 						b.Fatalf("write HEADERS: %v", err)
 					}
 					pending[streamID] = struct{}{}

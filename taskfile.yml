@@ -13,7 +13,7 @@ vars:
       staticcheck: honnef.co/go/tools/cmd/staticcheck@v0.8.2
       govulncheck: golang.org/x/vuln/cmd/govulncheck@v1.10.0
       gofumpt: mvdan.cc/gofumpt@v0.12.0
-      revive: github.com/mgechev/revive@v1.15.0
+      revive: github.com/mgechev/revive@v1.17.1
       gotestsum: gotest.tools/gotestsum@v1.13.0
 
 dotenv:

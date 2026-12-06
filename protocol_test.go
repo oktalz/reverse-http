@@ -155,9 +155,10 @@ func TestContinuationInterruption(t *testing.T) {
 	block := peer.encodeHeaders(
 		":method", "POST", ":scheme", "https", ":authority", "x", ":path", "/",
 	)
-	if err := peer.framer.WriteHeaders(http2.HeadersFrameParam{
+	err := peer.framer.WriteHeaders(http2.HeadersFrameParam{
 		StreamID: 1, BlockFragment: block[:len(block)/2], EndHeaders: false,
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("write HEADERS: %v", err)
 	}
 	// Inject a DATA frame — not allowed between HEADERS and CONTINUATION.
@@ -246,9 +247,10 @@ func TestSendFlowControl(t *testing.T) {
 	// Squeeze rhttp's send budget to 50 bytes per stream and 50 conn-wide.
 	// peer.handshake already sent an empty SETTINGS; we follow up with a
 	// targeted one before any HEADERS.
-	if err := peer.framer.WriteSettings(http2.Setting{
+	err := peer.framer.WriteSettings(http2.Setting{
 		ID: http2.SettingInitialWindowSize, Val: 50,
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("write SETTINGS: %v", err)
 	}
 	// rhttp will ACK this. Drain that ACK before proceeding.

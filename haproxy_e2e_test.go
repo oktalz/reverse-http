@@ -20,6 +20,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -171,7 +172,7 @@ func setupHAProxyOpts(t *testing.T, handler http.Handler, o e2eOptions) *e2eFixt
 	serverPEM, serverKeyPEM := ca.issue(t, sni, true /* serverAuth */)
 	clientPEM, clientKeyPEM := ca.issue(t, "worker-1", false /* clientAuth */)
 
-	combinedServer := append(append([]byte{}, serverPEM...), serverKeyPEM...)
+	combinedServer := slices.Concat(serverPEM, serverKeyPEM)
 	combinedServerPath := filepath.Join(dir, "server-combined.pem")
 	if err := os.WriteFile(combinedServerPath, combinedServer, 0o600); err != nil {
 		t.Fatalf("write server cert: %v", err)
@@ -712,7 +713,7 @@ func TestHAProxyRejectsUnauthenticatedWorker(t *testing.T) {
 
 	goodCA := newCA(t)
 	serverPEM, serverKeyPEM := goodCA.issue(t, sni, true)
-	combinedServer := append(append([]byte{}, serverPEM...), serverKeyPEM...)
+	combinedServer := slices.Concat(serverPEM, serverKeyPEM)
 	combinedPath := filepath.Join(dir, "server.pem")
 	if err := os.WriteFile(combinedPath, combinedServer, 0o600); err != nil {
 		t.Fatal(err)

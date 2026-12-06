@@ -244,9 +244,10 @@ func TestSSEStyleStreaming(t *testing.T) {
 func TestSendCreditMarkedDeadOnConnClose(t *testing.T) {
 	// Squeeze the send window to zero from the peer side so Write blocks.
 	peerSettings := func(p *testPeer) {
-		if err := p.framer.WriteSettings(http2.Setting{
+		err := p.framer.WriteSettings(http2.Setting{
 			ID: http2.SettingInitialWindowSize, Val: 0,
-		}); err != nil {
+		})
+		if err != nil {
 			t.Fatalf("write SETTINGS: %v", err)
 		}
 		// Drain the ACK.

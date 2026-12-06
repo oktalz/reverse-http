@@ -353,12 +353,13 @@ func TestProxyWorkerGracefulGoAwayDrain(t *testing.T) {
 	var encBuf bytes.Buffer
 	enc := hpack.NewEncoder(&encBuf)
 	_ = enc.WriteField(hpack.HeaderField{Name: ":status", Value: "200"})
-	if err := fr.WriteHeaders(http2.HeadersFrameParam{
+	err = fr.WriteHeaders(http2.HeadersFrameParam{
 		StreamID:      reqStream,
 		BlockFragment: encBuf.Bytes(),
 		EndHeaders:    true,
 		EndStream:     true,
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("write response HEADERS: %v", err)
 	}
 

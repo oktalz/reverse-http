@@ -215,12 +215,13 @@ func (p *testPeer) encodeHeaders(kv ...string) []byte {
 func (p *testPeer) sendHeaders(streamID uint32, endStream bool, kv ...string) {
 	p.t.Helper()
 	block := p.encodeHeaders(kv...)
-	if err := p.framer.WriteHeaders(http2.HeadersFrameParam{
+	err := p.framer.WriteHeaders(http2.HeadersFrameParam{
 		StreamID:      streamID,
 		BlockFragment: block,
 		EndHeaders:    true,
 		EndStream:     endStream,
-	}); err != nil {
+	})
+	if err != nil {
 		p.t.Fatalf("write HEADERS: %v", err)
 	}
 }
@@ -234,12 +235,13 @@ func (p *testPeer) sendHeadersNoEnd(streamID uint32, endStream bool, splitAt int
 	if splitAt < 0 || splitAt > len(block) {
 		splitAt = len(block) / 2
 	}
-	if err := p.framer.WriteHeaders(http2.HeadersFrameParam{
+	err := p.framer.WriteHeaders(http2.HeadersFrameParam{
 		StreamID:      streamID,
 		BlockFragment: block[:splitAt],
 		EndHeaders:    false,
 		EndStream:     endStream,
-	}); err != nil {
+	})
+	if err != nil {
 		p.t.Fatalf("write HEADERS (no END_HEADERS): %v", err)
 	}
 	if err := p.framer.WriteContinuation(streamID, true, block[splitAt:]); err != nil {
