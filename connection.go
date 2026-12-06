@@ -52,12 +52,13 @@ type connection struct {
 	shutdownCh <-chan struct{}
 }
 
-// maintainConnection keeps a single connection slot alive, reconnecting on
-// failure until the pool is shut down.
+// maintainConnection keeps a single connection slot alive, reconnecting
+// until the pool is shut down.
 //
-// Adds 0–500ms of jitter to the 1s base delay so a mass drop (proxy restart)
-// doesn't have every slot reconnect in lockstep one second later — the
-// thundering herd would just be repeated against the recovering proxy.
+// A tunnel that was established redials at once: a proxy reload drops every
+// tunnel together, and any wait is an outage. A failed dial, or a tunnel that
+// drops within minStableUptime, waits 1s plus 0-500ms of jitter so a
+// misbehaving or recovering proxy is not hammered in lockstep.
 func maintainConnection(opts ServerOptions, p *Pool) {
 	defer p.maintainers.Done()
 	once := &sync.Once{}
@@ -71,19 +72,35 @@ func maintainConnection(opts ServerOptions, p *Pool) {
 			return
 		default:
 		}
-		_ = dial(opts, p, once)
+		readyAt, _ := dial(opts, p, once)
+		delay := redialDelay(readyAt, time.Now(), rand.N(500*time.Millisecond))
+		if delay == 0 {
+			continue
+		}
 		select {
 		case <-p.shutdownCh:
 			once.Do(p.ready.Done)
 			return
-		case <-time.After(time.Second + rand.N(500*time.Millisecond)):
+		case <-time.After(delay):
 		}
 	}
 }
 
+// minStableUptime is how long a tunnel must stay up to count as established.
+var minStableUptime = time.Second
+
+// redialDelay returns how long a slot waits before its next dial. readyAt is
+// zero when the last tunnel never became ready.
+func redialDelay(readyAt, now time.Time, jitter time.Duration) time.Duration {
+	if !readyAt.IsZero() && now.Sub(readyAt) >= minStableUptime {
+		return 0
+	}
+	return time.Second + jitter
+}
+
 // dial establishes one reverse HTTP/2 connection and serves until it drops.
 // Always over TLS with ALPN h2 and a client certificate.
-func dial(opts ServerOptions, p *Pool, once *sync.Once) error {
+func dial(opts ServerOptions, p *Pool, once *sync.Once) (readyAt time.Time, err error) {
 	conf := &tls.Config{
 		RootCAs:      opts.CACertPool,
 		NextProtos:   []string{"h2"},
@@ -93,14 +110,14 @@ func dial(opts ServerOptions, p *Pool, once *sync.Once) error {
 	}
 	tlsConn, err := tls.Dial("tcp", opts.Addr, conf)
 	if err != nil {
-		return err
+		return time.Time{}, err
 	}
 	if err := tlsConn.Handshake(); err != nil {
-		return err
+		return time.Time{}, err
 	}
 	if state := tlsConn.ConnectionState(); state.NegotiatedProtocol != "h2" {
 		_ = tlsConn.Close()
-		return h2.ErrALPN
+		return time.Time{}, h2.ErrALPN
 	}
 
 	// Disable Nagle on the underlying TCP socket. HTTP/2 emits small framed
@@ -113,7 +130,7 @@ func dial(opts ServerOptions, p *Pool, once *sync.Once) error {
 	readyCh := make(chan struct{})
 	conn, errCh, err := startConnection(tlsConn, opts, readyCh, p.shutdownCh)
 	if err != nil {
-		return err
+		return time.Time{}, err
 	}
 	conn.pool = p
 	p.registerConn(conn)
@@ -125,8 +142,9 @@ func dial(opts ServerOptions, p *Pool, once *sync.Once) error {
 	case <-readyCh:
 	case err := <-errCh:
 		p.deregisterConn(conn)
-		return err
+		return time.Time{}, err
 	}
+	readyAt = time.Now()
 	once.Do(func() {
 		p.ready.Done()
 	})
@@ -134,7 +152,7 @@ func dial(opts ServerOptions, p *Pool, once *sync.Once) error {
 	select {
 	case err := <-errCh:
 		p.deregisterConn(conn)
-		return err
+		return readyAt, err
 	case <-conn.DrainStarted():
 		// The peer sent a graceful GOAWAY (HAProxy soft-stop/reload): the
 		// tunnel finishes its in-flight streams in the background while this
@@ -147,7 +165,7 @@ func dial(opts ServerOptions, p *Pool, once *sync.Once) error {
 			<-errCh
 			p.deregisterConn(conn)
 		}()
-		return nil
+		return readyAt, nil
 	}
 }
 

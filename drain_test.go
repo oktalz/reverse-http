@@ -211,7 +211,7 @@ func TestDialReleasesSlotOnGracefulGoaway(t *testing.T) {
 	p := newTestPool()
 	once := &sync.Once{}
 	dialRet := make(chan error, 1)
-	go func() { dialRet <- dial(opts, p, once) }()
+	go func() { _, err := dial(opts, p, once); dialRet <- err }()
 
 	<-started
 

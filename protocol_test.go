@@ -595,7 +595,7 @@ func TestSNIAutoDerivedFromAddr(t *testing.T) {
 
 	testPool := newTestPool()
 	go func() {
-		_ = dial(ServerOptions{
+		_, _ = dial(ServerOptions{
 			Addr:          addr,
 			SNIServerName: "", // ← intentionally empty; tls.Dial fills in "localhost"
 			TLSCert:       workerCert,
@@ -674,7 +674,7 @@ func TestSNIExplicitOverride(t *testing.T) {
 	// Dial by IP, but force SNI to a name covered by the cert.
 	testPool := newTestPool()
 	go func() {
-		_ = dial(ServerOptions{
+		_, _ = dial(ServerOptions{
 			Addr:          ln.Addr().String(), // "127.0.0.1:<port>"
 			SNIServerName: "rhttp-test",       // ← explicit, ignores Addr
 			TLSCert:       workerCert,

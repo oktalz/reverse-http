@@ -280,7 +280,7 @@ sel := rhttp.ProxySelectorFunc(func(req *http.Request, workers []*rhttp.ProxyWor
 4. The library decodes HEADERS/DATA frames, builds a `*http.Request` with a per-request context, and dispatches to your `Handler`.
 5. The handler's writes are funnelled through a single dedicated writer goroutine per connection — so concurrent streams don't serialise on a write mutex.
 
-Idle connections are kept alive with PING frames (`pingInterval = 30s`, `pingTimeout = 15s`); on drop the slot reconnects after a 1.0–1.5 s jittered backoff to avoid thundering-herd reconnects on proxy restart. The peer's `SETTINGS_MAX_FRAME_SIZE`, `INITIAL_WINDOW_SIZE`, and `HEADER_TABLE_SIZE` are honored; out-of-spec values are rejected with `PROTOCOL_ERROR` / `FLOW_CONTROL_ERROR`.
+Idle connections are kept alive with PING frames (`pingInterval = 30s`, `pingTimeout = 15s`); when a tunnel that was up for at least 1 s drops, the slot redials at once, so a proxy reload costs only the redial time. A failed dial, or a tunnel that drops within 1 s, waits 1.0 to 1.5 s (jittered) before the next attempt. The peer's `SETTINGS_MAX_FRAME_SIZE`, `INITIAL_WINDOW_SIZE`, and `HEADER_TABLE_SIZE` are honored; out-of-spec values are rejected with `PROTOCOL_ERROR` / `FLOW_CONTROL_ERROR`.
 
 ## Certificates (mandatory mTLS)
 
