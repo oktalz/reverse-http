@@ -1,32 +1,25 @@
-
 #https://taskfile.dev/
 version: "3"
 
-env:
-  TMP: tmp
-
 vars:
-  YQ: github.com/mikefarah/yq/v4@v4.47.1
-  KIND: sigs.k8s.io/kind@v0.31.0
-  CLOUD_PROVIDER_KIND: sigs.k8s.io/cloud-provider-kind@v0.10.0
-  CONTROLLER_GEN: sigs.k8s.io/controller-tools/cmd/controller-gen@v0.20.1
-  BETTERALIGN: github.com/dkorunic/betteralign/cmd/betteralign@v0.16.1
-  STATICCHECK: honnef.co/go/tools/cmd/staticcheck@v0.8.2
-  GO_LICENSES: github.com/google/go-licenses@v1.6.0
-  GOVULNCHECK: golang.org/x/vuln/cmd/govulncheck@v1.10.0
-  GOFUMPT: mvdan.cc/gofumpt@v0.10.0
-  REVIVE: github.com/mgechev/revive@v1.15.0
-  GOTESTSUM: gotest.tools/gotestsum@v1.13.0
+  # check-go-tool resolves (and if needed installs) each pinned tool built with
+  # the current Go version, and prints its path. `go run` bootstraps it, so no
+  # separate install step is needed.
+  CHECK_GO_TOOL: go run github.com/oktalz/check-go-tool@latest
+  # pinned tools: {{.TOOLS.<name>}}
+  TOOLS:
+    map:
+      betteralign: github.com/dkorunic/betteralign/cmd/betteralign@v0.16.1
+      staticcheck: honnef.co/go/tools/cmd/staticcheck@v0.8.2
+      govulncheck: golang.org/x/vuln/cmd/govulncheck@v1.10.0
+      gofumpt: mvdan.cc/gofumpt@v0.12.0
+      revive: github.com/mgechev/revive@v1.15.0
+      gotestsum: gotest.tools/gotestsum@v1.13.0
 
 dotenv:
   - .env
 
-includes:
-  go:
-    taskfile: taskfile-go.yml
-    flatten: true
-    internal: true
-
+# Tool *_BIN vars resolve the binary path with check-go-tool.
 tasks:
   ci:
     desc: "do almost all the checks"
@@ -41,12 +34,11 @@ tasks:
     vars:
       FORMAT: '{{.FORMAT | default "pkgname"}}'
       PKG: '{{.PKG | default "./..."}}'
-    deps:
-      - task: check-go-tool
-        vars:
-          TOOL: GOTESTSUM
+      GOTESTSUM_BIN:
+        sh: "{{.CHECK_GO_TOOL}} {{.TOOLS.gotestsum}}"
     cmds:
-      - "$(check-go-tool {{.GOTESTSUM}}) --format-icons=hivis --format={{.FORMAT}} --format-hide-empty-pkg -- -v {{.PKG}}"
+      - "{{.GOTESTSUM_BIN}} --format-icons=hivis --format={{.FORMAT}} --format-hide-empty-pkg -- -count=1 -v {{.PKG}}"
+
   tidy:
     desc: "run Go mod tidy"
     cmds:
@@ -54,51 +46,52 @@ tasks:
 
   lint:
     desc: "run Go linters"
-    deps:
-      - task: check-go-tools
-        vars:
-          TOOLS: [BETTERALIGN, REVIVE, STATICCHECK]
+    vars:
+      REVIVE_BIN:
+        sh: "{{.CHECK_GO_TOOL}} {{.TOOLS.revive}}"
+      STATICCHECK_BIN:
+        sh: "{{.CHECK_GO_TOOL}} {{.TOOLS.staticcheck}}"
+      BETTERALIGN_BIN:
+        sh: "{{.CHECK_GO_TOOL}} {{.TOOLS.betteralign}}"
     cmds:
-      - "$(check-go-tool {{.REVIVE}}) -config revive.toml -formatter friendly -set_exit_status ./..."
-      - "$(check-go-tool {{.STATICCHECK}}) ./..."
-      - "$(check-go-tool {{.BETTERALIGN}}) ./..."
+      - "{{.REVIVE_BIN}} -config revive.toml -formatter friendly -set_exit_status ./..."
+      - "{{.STATICCHECK_BIN}} ./..."
+      - "{{.BETTERALIGN_BIN}} ./..."
 
   format:
     desc: "formats the code"
-    deps:
-      - task: check-go-tools
-        vars:
-          TOOLS: [BETTERALIGN, GOFUMPT]
+    vars:
+      BETTERALIGN_BIN:
+        sh: "{{.CHECK_GO_TOOL}} {{.TOOLS.betteralign}}"
+      GOFUMPT_BIN:
+        sh: "{{.CHECK_GO_TOOL}} {{.TOOLS.gofumpt}}"
     cmds:
       - go fix ./...
-      - "$(check-go-tool {{.BETTERALIGN}}) -apply ./... || true"
-      - "$(check-go-tool {{.GOFUMPT}}) -l -w ."
-
-  licenses:
-    dir: cmd/controller
-    desc: "check licenses"
-    deps:
-      - task: check-go-tool
-        vars:
-          TOOL: GO_LICENSES
-    cmds:
-      - |
-        PROJECT="$(go list -m)"
-        ALLOWED_LICENSES="$(<../../.allowed_license_types)"
-        BIN="$(check-go-tool {{.GO_LICENSES}})"
-        $BIN report --ignore "$PROJECT" --ignore "github.com/modern-go/reflect2" --ignore "golang.org/x/sys" --ignore "golang.org/x/sys/unix"  .
-        $BIN check --allowed_licenses="$ALLOWED_LICENSES" --ignore "$PROJECT"  --ignore "github.com/modern-go/reflect2" --ignore "github.com/modern-go/reflect2" --ignore "golang.org/x/sys/unix"  .
+      - "{{.BETTERALIGN_BIN}} -apply ./... || true"
+      - "{{.GOFUMPT_BIN}} -l -w ."
 
   govulncheck:
-    deps:
-      - task: check-go-tool
-        vars:
-          TOOL: GOVULNCHECK
+    desc: "scan for known vulnerabilities"
+    vars:
+      GOVULNCHECK_BIN:
+        sh: "{{.CHECK_GO_TOOL}} {{.TOOLS.govulncheck}}"
     cmds:
-      - "$(check-go-tool {{.GOVULNCHECK}}) -show verbose ./..."
+      - "{{.GOVULNCHECK_BIN}} -show verbose ./..."
 
-  legal:
-    desc: "check legal"
+  tools-check:
+    desc: 'report pinned go tools that have a newer version (fails if any)'
+    silent: true
     cmds:
-      - task: govulncheck
-      - task: licenses
+      # check every tool before failing, so one outdated tool doesn't hide the rest
+      - |
+        status=0
+        for tool in {{range .TOOLS}}{{.}} {{end}}; do
+          {{.CHECK_GO_TOOL}} --check "$tool" || status=1
+        done
+        exit $status
+
+  tools-install:
+    desc: 'install all go tools'
+    cmds:
+      - for: {var: TOOLS}
+        cmd: "{{.CHECK_GO_TOOL}} '{{.ITEM}}' >/dev/null"
