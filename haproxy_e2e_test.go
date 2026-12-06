@@ -19,6 +19,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -69,6 +71,68 @@ type e2eFixture struct {
 	sni         string
 	pool        *Pool
 	stopHAProxy func()
+	masterSock  string
+}
+
+type e2eOptions struct {
+	Threads      int
+	MasterWorker bool
+}
+
+var haproxyVersionRe = regexp.MustCompile(`version (\d+)\.(\d+)`)
+
+func parseHAProxyVersion(out string) (major, minor int, err error) {
+	m := haproxyVersionRe.FindStringSubmatch(out)
+	if m == nil {
+		return 0, 0, fmt.Errorf("no haproxy version in %q", out)
+	}
+	major, _ = strconv.Atoi(m[1])
+	minor, _ = strconv.Atoi(m[2])
+	return major, minor, nil
+}
+
+func haproxyVersion(bin string) (major, minor int, err error) {
+	out, err := exec.Command(bin, "-v").CombinedOutput()
+	if err != nil {
+		return 0, 0, fmt.Errorf("haproxy -v: %w", err)
+	}
+	return parseHAProxyVersion(string(out))
+}
+
+// checkHAProxyConfig skips on haproxy older than 3.4 and fails on a rejected config.
+func checkHAProxyConfig(t *testing.T, bin, cfgPath string) {
+	t.Helper()
+	major, minor, err := haproxyVersion(bin)
+	if err != nil {
+		t.Fatalf("haproxy version: %v", err)
+	}
+	if major < 3 || (major == 3 && minor < 4) {
+		t.Skipf("haproxy %d.%d lacks reverse-http support (needs >= 3.4)", major, minor)
+	}
+	if out, err := exec.Command(bin, "-c", "-f", cfgPath).CombinedOutput(); err != nil {
+		t.Fatalf("haproxy -c failed: %v\n%s", err, out)
+	}
+}
+
+// reload asks the master process for a reload and waits for its verdict.
+func (f *e2eFixture) reload() error {
+	c, err := net.Dial("unix", f.masterSock)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(10 * time.Second))
+	if _, err := io.WriteString(c, "reload\n"); err != nil {
+		return err
+	}
+	b, err := io.ReadAll(c)
+	if err != nil {
+		return err
+	}
+	if !strings.HasPrefix(string(b), "Success=1") {
+		return fmt.Errorf("reload refused: %s", b)
+	}
+	return nil
 }
 
 // setupHAProxy provisions: a self-signed cert, an HAProxy subprocess with
@@ -78,6 +142,14 @@ type e2eFixture struct {
 // handler is the application served behind the reverse tunnel.
 func setupHAProxy(t *testing.T, handler http.Handler) *e2eFixture {
 	t.Helper()
+	return setupHAProxyOpts(t, handler, e2eOptions{})
+}
+
+func setupHAProxyOpts(t *testing.T, handler http.Handler, o e2eOptions) *e2eFixture {
+	t.Helper()
+	if o.Threads == 0 {
+		o.Threads = 1
+	}
 	bin := haproxyBin()
 	if bin == "" {
 		t.Skip("haproxy not found (set HAPROXY_BIN or put it on PATH)")
@@ -111,12 +183,21 @@ func setupHAProxy(t *testing.T, handler http.Handler) *e2eFixture {
 	tunnelPort := freePort(t)
 	publicPort := freePort(t)
 
+	masterSock := filepath.Join(dir, "m.sock")
+	args := []string{"-f", filepath.Join(dir, "haproxy.cfg")}
+	globalExtra := ""
+	if o.MasterWorker {
+		args = append([]string{"-W", "-S", masterSock}, args...)
+		// Old workers must not outlive the test.
+		globalExtra = "    hard-stop-after 10s\n"
+	}
+
 	cfg := fmt.Sprintf(`
 global
     log stdout format raw daemon
     expose-experimental-directives
-    nbthread 1
-
+    nbthread %d
+%s
 defaults
     mode http
     log global
@@ -141,30 +222,18 @@ backend app
     http-reuse always
     retries 5
     retry-on all-retryable-errors
-    server workers rhttp@ idle-ping 20s
-`, tunnelPort, combinedServerPath, caPath, sni, publicPort)
+    server workers rhttp@ idle-ping 20s pool-purge-delay 20d
+`, o.Threads, globalExtra, tunnelPort, combinedServerPath, caPath, sni, publicPort)
 	cfgPath := filepath.Join(dir, "haproxy.cfg")
 	if err := os.WriteFile(cfgPath, []byte(cfg), 0o600); err != nil {
 		t.Fatalf("write cfg: %v", err)
 	}
 
-	// Validate the config first — clearer error than a half-started daemon.
-	// reverse-http requires HAProxy >= 3.4-dev10 (and several keywords were
-	// introduced earlier in the 3.x line). If validation fails because of
-	// missing keywords, skip cleanly rather than failing.
-	if out, err := exec.Command(bin, "-c", "-f", cfgPath).CombinedOutput(); err != nil {
-		s := string(out)
-		if strings.Contains(s, "unknown keyword") ||
-			strings.Contains(s, "rhttp@") ||
-			strings.Contains(s, "attach-srv") {
-			t.Skipf("haproxy %q lacks reverse-http support (needs >= 3.4-dev10):\n%s", bin, out)
-		}
-		t.Fatalf("haproxy -c failed: %v\n%s", err, out)
-	}
+	checkHAProxyConfig(t, bin, cfgPath)
 
 	// Start HAProxy.
 	hpOut := &bytes.Buffer{}
-	hp := exec.Command(bin, "-f", cfgPath)
+	hp := exec.Command(bin, args...)
 	hp.Stdout = hpOut
 	hp.Stderr = hpOut
 	if err := hp.Start(); err != nil {
@@ -254,6 +323,7 @@ backend app
 		sni:         sni,
 		pool:        pool,
 		stopHAProxy: stopHAProxy,
+		masterSock:  masterSock,
 	}
 	// On test failure, dump HAProxy logs — easier than digging via t.Logf
 	// inside every assertion.
@@ -655,12 +725,7 @@ frontend reverse-in
 	if err := os.WriteFile(cfgPath, []byte(cfg), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if out, err := exec.Command(bin, "-c", "-f", cfgPath).CombinedOutput(); err != nil {
-		if strings.Contains(string(out), "unknown keyword") {
-			t.Skipf("haproxy %q lacks required keywords:\n%s", bin, out)
-		}
-		t.Fatalf("haproxy -c failed: %v\n%s", err, out)
-	}
+	checkHAProxyConfig(t, bin, cfgPath)
 	hp := exec.Command(bin, "-f", cfgPath)
 	hpOut := &bytes.Buffer{}
 	hp.Stdout, hp.Stderr = hpOut, hpOut
@@ -733,5 +798,24 @@ func TestHAProxyRetryConfigParses(t *testing.T) {
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
 		t.Fatalf("status = %d", resp.StatusCode)
+	}
+}
+
+func TestHAProxyVersionParse(t *testing.T) {
+	cases := []struct {
+		in           string
+		major, minor int
+		wantErr      bool
+	}{
+		{"HAProxy version 3.6-dev0-8844e2-51 2026/12/04 - https://haproxy.org/", 3, 6, false},
+		{"HAProxy version 3.4.2 2026/01/01", 3, 4, false},
+		{"HAProxy version 2.8.5-aaba8d0 2023/12/07", 2, 8, false},
+		{"garbage", 0, 0, true},
+	}
+	for _, c := range cases {
+		major, minor, err := parseHAProxyVersion(c.in)
+		if (err != nil) != c.wantErr || major != c.major || minor != c.minor {
+			t.Errorf("%q: got %d.%d err=%v", c.in, major, minor, err)
+		}
 	}
 }
