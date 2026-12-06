@@ -248,29 +248,26 @@ func (c *Conn) encodeRegularHeaders(header http.Header) {
 func (c *Conn) submit(intent *writeIntent) error {
 	done, _ := donePool.Get().(chan error)
 	intent.done = done
-	defer func() {
-		select {
-		case <-done:
-		default:
-		}
-		donePool.Put(done)
-	}()
 
 	select {
 	case c.writeQ <- intent:
 	case <-c.writeDeadCh:
 		releaseIntent(intent)
+		donePool.Put(done)
 		return c.writeErr
 	}
 
 	select {
 	case err := <-done:
+		donePool.Put(done)
 		return err
 	case <-c.writeDeadCh:
 		select {
 		case err := <-done:
+			donePool.Put(done)
 			return err
 		default:
+			// Not pooled: the dying writer may still answer on this channel.
 			return c.writeErr
 		}
 	}

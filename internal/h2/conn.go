@@ -282,17 +282,16 @@ func (c *Conn) FailAllStreams(err error) {
 	}
 }
 
-// activeStreamWindows returns a snapshot of pointers to every live stream's
-// SendWindow. Used by ApplyPeerSettings to apply an INITIAL_WINDOW_SIZE delta
-// to every existing stream atomically.
-func (c *Conn) activeStreamWindows() []*int32 {
+// applyInitialWindow applies a new peer SETTINGS_INITIAL_WINDOW_SIZE to every
+// live stream. It holds streamsMu so no stream is released and reused meanwhile.
+func (c *Conn) applyInitialWindow(size int32) {
 	c.streamsMu.Lock()
-	out := make([]*int32, 0, len(c.streams))
+	defer c.streamsMu.Unlock()
+	windows := make([]*int32, 0, len(c.streams))
 	for _, s := range c.streams {
-		out = append(out, &s.SendWindow)
+		windows = append(windows, &s.SendWindow)
 	}
-	c.streamsMu.Unlock()
-	return out
+	c.Send.ApplyInitialWindowDelta(size, windows)
 }
 
 // ---- graceful drain ---------------------------------------------------------
@@ -402,8 +401,7 @@ func (c *Conn) ApplyPeerSettings(f *http2.SettingsFrame) error {
 			if s.Val > 1<<31-1 {
 				return ErrBadSettings
 			}
-			windows := c.activeStreamWindows()
-			c.Send.ApplyInitialWindowDelta(int32(s.Val), windows)
+			c.applyInitialWindow(int32(s.Val))
 		case http2.SettingHeaderTableSize:
 			// The encoder is owned by the writer goroutine; route the size
 			// change through the queue so it lands in-order with respect to
@@ -566,27 +564,29 @@ func (c *Conn) emitHeader(hf hpack.HeaderField) {
 // would leak the padding out of the peer's view of our receive window until
 // the sender stalled.
 func (c *Conn) HandleInboundData(streamID uint32, data []byte, flowLen uint32, endStream bool) {
-	s := c.GetStream(streamID)
-	if flowLen > 0 {
-		c.SendWindowUpdate(0, flowLen)
-		if s != nil {
-			c.SendWindowUpdate(streamID, flowLen)
+	// Held across the push: a released stream may already serve another conn.
+	c.streamsMu.Lock()
+	s := c.streams[streamID]
+	if s != nil {
+		if len(data) > 0 {
+			buf, bp := GetDataSlice(len(data))
+			copy(buf, data)
+			s.PushData(DataChunk{Data: buf, Bp: bp})
+		}
+		if endStream {
+			s.CloseData()
 		}
 	}
-	if s == nil {
-		if flowLen > 0 {
-			c.SendRSTStream(streamID, http2.ErrCodeStreamClosed)
-		}
+	c.streamsMu.Unlock()
+	if flowLen == 0 {
 		return
 	}
-	if len(data) > 0 {
-		buf, bp := GetDataSlice(len(data))
-		copy(buf, data)
-		s.PushData(DataChunk{Data: buf, Bp: bp})
+	c.SendWindowUpdate(0, flowLen)
+	if s == nil {
+		c.SendRSTStream(streamID, http2.ErrCodeStreamClosed)
+		return
 	}
-	if endStream {
-		s.CloseData()
-	}
+	c.SendWindowUpdate(streamID, flowLen)
 }
 
 // HandleWindowUpdate applies a WINDOW_UPDATE to either the conn-level or
@@ -596,16 +596,22 @@ func (c *Conn) HandleWindowUpdate(streamID uint32, inc int32) {
 		c.Send.AddConn(inc)
 		return
 	}
-	if s := c.GetStream(streamID); s != nil {
+	// Held across the add: a released stream may already serve another conn.
+	c.streamsMu.Lock()
+	if s := c.streams[streamID]; s != nil {
 		c.Send.AddStream(&s.SendWindow, inc)
 	}
+	c.streamsMu.Unlock()
 }
 
 // HandleRSTStream fails the matching stream's body with ErrStreamReset.
 func (c *Conn) HandleRSTStream(streamID uint32) {
-	if s := c.GetStream(streamID); s != nil {
+	// Held across the call: a released stream may already serve another conn.
+	c.streamsMu.Lock()
+	if s := c.streams[streamID]; s != nil {
 		s.FailBody(ErrStreamReset)
 	}
+	c.streamsMu.Unlock()
 }
 
 // ---- Read deadline helpers ------------------------------------------------

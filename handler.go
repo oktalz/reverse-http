@@ -59,6 +59,10 @@ func serve(c *connection, readyCh chan struct{}) error {
 			return h2.ErrGoaway
 		}
 		c.SetIdleDeadline()
+		// A drain finished by another goroutine may have lost its wake-up above.
+		if c.DrainComplete() {
+			return h2.ErrGoaway
+		}
 		f, err := c.Framer.ReadFrame()
 		if err != nil {
 			if h2.IsNetTimeout(err) {
