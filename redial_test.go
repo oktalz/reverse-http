@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"io"
 	"net/http"
 	"runtime/pprof"
 	"slices"
@@ -40,6 +41,8 @@ type redialPeer struct {
 	opts ServerOptions
 	ca   *testCA
 	cns  []string // client certificate CN per accepted tunnel
+	// rotatedAt holds the arrival time of each rotation GOAWAY.
+	rotatedAt []time.Time
 
 	mu      sync.Mutex
 	accepts []time.Time
@@ -103,6 +106,24 @@ func newRedialPeer(t *testing.T, hold time.Duration) *redialPeer {
 				rp.cns = append(rp.cns, tc.ConnectionState().PeerCertificates[0].Subject.CommonName)
 				rp.mu.Unlock()
 				fr := http2.NewFramer(c, c)
+				go func() {
+					// Skip the client preface, then watch for GOAWAY.
+					if _, err := io.CopyN(io.Discard, c, int64(len(clientPreface))); err != nil {
+						return
+					}
+					for {
+						f, err := fr.ReadFrame()
+						if err != nil {
+							return
+						}
+						// Only rotation uses the "no stream refused" last-stream-id.
+						if g, ok := f.(*http2.GoAwayFrame); ok && g.ErrCode == http2.ErrCodeNo && g.LastStreamID == 1<<31-1 {
+							rp.mu.Lock()
+							rp.rotatedAt = append(rp.rotatedAt, time.Now())
+							rp.mu.Unlock()
+						}
+					}
+				}()
 				_ = fr.WriteSettings()
 				time.Sleep(hold)
 				rp.mu.Lock()
@@ -183,5 +204,56 @@ func TestShutdownDuringFastRedial(t *testing.T) {
 	_ = prof.WriteTo(&buf, 1)
 	if n := prof.Count(); n != 0 {
 		t.Fatalf("%d leaked goroutines:\n%s", n, buf.String())
+	}
+}
+
+func TestMaxTunnelAgeRotatesGracefully(t *testing.T) {
+	oldMin := minTunnelAge
+	minTunnelAge = 0
+	t.Cleanup(func() { minTunnelAge = oldMin })
+
+	// The peer never closes: only rotation can produce new tunnels.
+	rp := newRedialPeer(t, time.Hour)
+	rp.opts.MaxTunnelAge = 400 * time.Millisecond
+	pool := startRedialPool(t, rp)
+	rp.waitTunnels(t, 3)
+
+	deadline := time.Now().Add(3 * time.Second)
+	var accepts, rotated []time.Time
+	for {
+		accepts, _ = rp.times()
+		rp.mu.Lock()
+		rotated = slices.Clone(rp.rotatedAt)
+		rp.mu.Unlock()
+		if len(rotated) >= 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d rotation GOAWAY frames for %d tunnels, want at least 2", len(rotated), len(accepts))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// With one slot, rotation k retires tunnel k after tunnel k+1 is up.
+	for i, at := range rotated[:2] {
+		if at.Before(accepts[i+1]) {
+			t.Errorf("tunnel %d got GOAWAY %v before its replacement was accepted", i, accepts[i+1].Sub(at))
+		}
+	}
+	// Retired tunnels must close although the peer never does: a tunnel
+	// lives one age plus the 1 s grace, so only a few are open at once.
+	rp.waitTunnels(t, 12)
+	pool.connsMu.Lock()
+	n := len(pool.conns)
+	pool.connsMu.Unlock()
+	if n > 8 {
+		t.Fatalf("%d tunnels registered after 12 dials: retired tunnels do not close", n)
+	}
+}
+
+func TestMaxTunnelAgeTooShortIsRejected(t *testing.T) {
+	rp := newRedialPeer(t, time.Hour)
+	rp.opts.MaxTunnelAge = time.Second
+	if _, err := NewConnectionPool(rp.opts); err == nil {
+		t.Fatal("MaxTunnelAge of 1s accepted, want an error")
 	}
 }

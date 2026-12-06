@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/oktalz/reverse-http/internal/h2"
+	"golang.org/x/net/http2"
 )
 
 // ServerOptions holds the configuration for the reverse HTTP/2 connection
@@ -43,6 +44,13 @@ type ServerOptions struct {
 	// CertExpiryWarning is how long before the worker certificate expires
 	// each dial logs a warning. Zero means 14 days; negative disables.
 	CertExpiryWarning time.Duration
+	// MaxTunnelAge, when set, replaces each tunnel after between half and
+	// all of this time: the slot dials a new tunnel and, once that one is
+	// up, closes the old one gracefully. A reloaded proxy can keep old tunnels attached to
+	// its stopping process while long requests finish; rotation bounds how
+	// long the new process stays without tunnels. Zero disables rotation.
+	// The minimum is 10 s.
+	MaxTunnelAge time.Duration
 	// MaxConcurrentStreams is the value advertised to the peer in
 	// SETTINGS_MAX_CONCURRENT_STREAMS — i.e. the cap on how many streams the
 	// peer can multiplex simultaneously on each tunnel. Zero means use the
@@ -76,9 +84,18 @@ func maintainConnection(opts ServerOptions, p *Pool) {
 	defer p.maintainers.Done()
 	once := &sync.Once{}
 	lastErr := ""
+	// retire closes the previous tunnel; it runs once its replacement is up.
+	var retire func()
+	runRetire := func() {
+		if retire != nil {
+			retire()
+			retire = nil
+		}
+	}
 	for {
 		select {
 		case <-p.shutdownCh:
+			runRetire()
 			// Even if we never reached a successful dial, release the Ready
 			// waiter so callers don't hang on pool.Ready().Wait() after
 			// Shutdown returns.
@@ -86,7 +103,7 @@ func maintainConnection(opts ServerOptions, p *Pool) {
 			return
 		default:
 		}
-		readyAt, err := dial(opts, p, once)
+		readyAt, rotated, err := dial(opts, p, once, runRetire)
 		// One line per distinct failure, not one per retry.
 		if err == nil || !readyAt.IsZero() {
 			lastErr = ""
@@ -97,6 +114,11 @@ func maintainConnection(opts ServerOptions, p *Pool) {
 			default:
 				slog.Warn("rhttp: dial failed", "addr", opts.Addr, "err", err)
 			}
+		}
+		if rotated != nil {
+			// The old tunnel still serves: dial its replacement at once.
+			retire = rotated
+			continue
 		}
 		delay := redialDelay(readyAt, time.Now(), rand.N(500*time.Millisecond))
 		if delay == 0 {
@@ -110,6 +132,12 @@ func maintainConnection(opts ServerOptions, p *Pool) {
 		}
 	}
 }
+
+// minTunnelAge stops rotation from becoming a handshake loop.
+var minTunnelAge = 10 * time.Second
+
+// rotateGrace lets requests already sent by the proxy reach a rotated tunnel.
+const rotateGrace = time.Second
 
 // minStableUptime is how long a tunnel must stay up to count as established.
 var minStableUptime = time.Second
@@ -125,7 +153,7 @@ func redialDelay(readyAt, now time.Time, jitter time.Duration) time.Duration {
 
 // dial establishes one reverse HTTP/2 connection and serves until it drops.
 // Always over TLS with ALPN h2 and a client certificate.
-func dial(opts ServerOptions, p *Pool, once *sync.Once) (readyAt time.Time, err error) {
+func dial(opts ServerOptions, p *Pool, once *sync.Once, onReady func()) (readyAt time.Time, retire func(), err error) {
 	conf := &tls.Config{
 		RootCAs:          opts.CACertPool,
 		NextProtos:       []string{"h2"},
@@ -147,15 +175,15 @@ func dial(opts ServerOptions, p *Pool, once *sync.Once) (readyAt time.Time, err 
 	}
 	tlsConn, err := tls.Dial("tcp", opts.Addr, conf)
 	if err != nil {
-		return time.Time{}, err
+		return time.Time{}, nil, err
 	}
 	if err := tlsConn.Handshake(); err != nil {
-		return time.Time{}, err
+		return time.Time{}, nil, err
 	}
 	state := tlsConn.ConnectionState()
 	if state.NegotiatedProtocol != "h2" {
 		_ = tlsConn.Close()
-		return time.Time{}, h2.ErrALPN
+		return time.Time{}, nil, h2.ErrALPN
 	}
 	if notAfter, warn := certExpiryWarning(state, opts.CertExpiryWarning, time.Now()); warn {
 		slog.Warn("rhttp: worker certificate expires soon", "not_after", notAfter, "addr", opts.Addr)
@@ -171,7 +199,7 @@ func dial(opts ServerOptions, p *Pool, once *sync.Once) (readyAt time.Time, err 
 	readyCh := make(chan struct{})
 	conn, errCh, err := startConnection(tlsConn, opts, readyCh, p.shutdownCh)
 	if err != nil {
-		return time.Time{}, err
+		return time.Time{}, nil, err
 	}
 	conn.pool = p
 	p.registerConn(conn)
@@ -183,17 +211,27 @@ func dial(opts ServerOptions, p *Pool, once *sync.Once) (readyAt time.Time, err 
 	case <-readyCh:
 	case err := <-errCh:
 		p.deregisterConn(conn)
-		return time.Time{}, err
+		return time.Time{}, nil, err
 	}
 	readyAt = time.Now()
+	onReady()
 	once.Do(func() {
 		p.ready.Done()
 	})
 
+	var rotate <-chan time.Time
+	if opts.MaxTunnelAge > 0 {
+		// Jitter spreads the slots, so one of them rotates soon after a reload.
+		rotate = time.After(opts.MaxTunnelAge/2 + rand.N(opts.MaxTunnelAge/2+1))
+	}
 	select {
 	case err := <-errCh:
 		p.deregisterConn(conn)
-		return readyAt, err
+		return readyAt, nil, err
+	case <-rotate:
+		// The tunnel keeps serving until the slot's next tunnel is ready.
+		// Then GOAWAY stops new streams and it drains in the background.
+		return readyAt, func() { p.retire(conn, errCh) }, nil
 	case <-conn.DrainStarted():
 		// The peer sent a graceful GOAWAY (HAProxy soft-stop/reload): the
 		// tunnel finishes its in-flight streams in the background while this
@@ -204,8 +242,23 @@ func dial(opts ServerOptions, p *Pool, once *sync.Once) (readyAt time.Time, err 
 			<-errCh
 			p.deregisterConn(conn)
 		})
-		return readyAt, nil
+		return readyAt, nil, nil
 	}
+}
+
+// retire closes a rotated tunnel gracefully: GOAWAY stops new streams, then
+// the tunnel drains in the background.
+func (p *Pool) retire(conn *connection, errCh <-chan error) {
+	_ = conn.SendGoAway(1<<31-1, http2.ErrCodeNo)
+	p.maintainers.Go(func() {
+		select {
+		case <-time.After(rotateGrace):
+			conn.BeginDrain()
+			<-errCh
+		case <-errCh:
+		}
+		p.deregisterConn(conn)
+	})
 }
 
 // startConnection wraps an already-established net.Conn in a worker

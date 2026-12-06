@@ -3,6 +3,7 @@ package rhttp
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"time"
 )
@@ -139,6 +140,9 @@ func validateOptions(opts *ServerOptions) error {
 	}
 	if opts.Handler == nil {
 		return errors.New("rhttp: ServerOptions.Handler is required")
+	}
+	if opts.MaxTunnelAge != 0 && opts.MaxTunnelAge < minTunnelAge {
+		return fmt.Errorf("rhttp: ServerOptions.MaxTunnelAge must be 0 or at least %v", minTunnelAge)
 	}
 	if opts.GetClientCertificate == nil && (len(opts.TLSCert.Certificate) == 0 || opts.TLSCert.PrivateKey == nil) {
 		return ErrMTLSRequired

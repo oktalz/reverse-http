@@ -40,6 +40,7 @@ func main() {
 		keyPEM  = flag.String("key", "rhttp-certs/rhttp-worker.key", "worker client key (PEM)")
 		caPEM   = flag.String("ca", "", "CA that signed the proxy's server cert (PEM); empty = use system roots")
 		nbConn  = flag.Int("conns", 2, "number of tunnel connections to maintain")
+		maxAge  = flag.Duration("max-tunnel-age", 30*time.Second, "replace each tunnel after this long; 0 disables")
 	)
 	flag.Parse()
 
@@ -95,6 +96,7 @@ func main() {
 		CACertPool:           caPool,
 		Handler:              mux,
 		NBConn:               *nbConn,
+		MaxTunnelAge:         *maxAge,
 	})
 	if err != nil {
 		log.Fatalf("new pool: %v", err)

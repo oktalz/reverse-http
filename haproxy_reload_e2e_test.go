@@ -228,3 +228,81 @@ func TestHAProxyThreads(t *testing.T) {
 		})
 	}
 }
+
+// TestHAProxyIdleTunnelsStay: haproxy must not purge idle tunnels. Its idle
+// pool purge runs every pool-purge-delay (default 5 s) and closes tunnels
+// that carry no traffic; the recommended config sets a long delay.
+func TestHAProxyIdleTunnelsStay(t *testing.T) {
+	if testing.Short() {
+		t.Skip("waits 6 s")
+	}
+	f := setupHAProxyOpts(t, nil, e2eOptions{Threads: 2})
+	defer f.Close()
+	time.Sleep(6 * time.Second)
+	if n := f.dials.Load(); n != 4 {
+		t.Fatalf("%d tunnel dials after 6 s idle, want 4: haproxy closed idle tunnels", n)
+	}
+}
+
+// TestHAProxyReloadLongRequest: haproxy keeps every tunnel attached to the
+// old worker until its last request ends, so the new worker has none.
+// MaxTunnelAge bounds that outage; without it this test sees about 4.5 s.
+func TestHAProxyReloadLongRequest(t *testing.T) {
+	if testing.Short() {
+		t.Skip("runs 8 s")
+	}
+	const (
+		longFor  = 5 * time.Second
+		maxAge   = 2 * time.Second
+		recovery = maxAge + 500*time.Millisecond
+	)
+	oldMin := minTunnelAge
+	minTunnelAge = 0
+	t.Cleanup(func() { minTunnelAge = oldMin })
+
+	f := setupHAProxyOpts(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/long" {
+			w.(http.Flusher).Flush()
+			time.Sleep(longFor)
+		}
+		_, _ = io.WriteString(w, "ok")
+	}), e2eOptions{Threads: 2, MasterWorker: true, MaxTunnelAge: maxAge})
+	defer f.Close()
+
+	long := make(chan string, 1)
+	go func() {
+		resp, err := f.get("/long")
+		if err != nil {
+			long <- err.Error()
+			return
+		}
+		b, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		long <- fmt.Sprintf("%d %s %v", resp.StatusCode, b, err)
+	}()
+	time.Sleep(300 * time.Millisecond)
+
+	reloaded := time.Now()
+	if err := f.reload(); err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	// Fresh connections only: they reach the new haproxy worker.
+	client := &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
+	for {
+		resp, err := client.Get("http://" + f.publicAddr + "/x")
+		if err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == 200 {
+				break
+			}
+		}
+		if time.Since(reloaded) > recovery {
+			t.Fatalf("no 200 from the new haproxy worker within %v of the reload", recovery)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Logf("new haproxy worker served after %v", time.Since(reloaded).Round(time.Millisecond))
+	if got := <-long; got != "200 ok <nil>" {
+		t.Fatalf("long request across the reload: %s", got)
+	}
+}

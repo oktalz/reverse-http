@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -72,11 +73,13 @@ type e2eFixture struct {
 	pool        *Pool
 	stopHAProxy func()
 	masterSock  string
+	dials       *atomic.Int32 // TLS handshakes completed by the worker
 }
 
 type e2eOptions struct {
 	Threads      int
 	MasterWorker bool
+	MaxTunnelAge time.Duration
 }
 
 var haproxyVersionRe = regexp.MustCompile(`version (\d+)\.(\d+)`)
@@ -276,12 +279,18 @@ backend app
 		})
 	}
 
+	dials := &atomic.Int32{}
 	pool, err := NewConnectionPool(ServerOptions{
 		Addr:          fmt.Sprintf("127.0.0.1:%d", tunnelPort),
 		SNIServerName: sni,
 		TLSCert:       cert,
 		CACertPool:    caPool,
 		Handler:       handler,
+		MaxTunnelAge:  o.MaxTunnelAge,
+		VerifyConnection: func(tls.ConnectionState) error {
+			dials.Add(1)
+			return nil
+		},
 		// 4 tunnels match the comfortable working point established in the
 		// matching unit tests; lower values race the HAProxy idle pool
 		// under bursty load.
@@ -324,6 +333,7 @@ backend app
 		pool:        pool,
 		stopHAProxy: stopHAProxy,
 		masterSock:  masterSock,
+		dials:       dials,
 	}
 	// On test failure, dump HAProxy logs — easier than digging via t.Logf
 	// inside every assertion.

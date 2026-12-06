@@ -101,6 +101,7 @@ func main() {
 | `MaxConcurrentStreams` | `SETTINGS_MAX_CONCURRENT_STREAMS` advertised per tunnel. Default 100.                                                                                             |
 | `GetClientCertificate` | Callback that supplies the client certificate on every dial. **Optional**: when set, `TLSCert` is not needed. See [Renewing the worker certificate](#renewing-the-worker-certificate). |
 | `VerifyConnection`     | Callback that runs after the standard verification of the proxy certificate. **Optional**. See [Restricting the proxy CA](#restricting-the-proxy-ca).            |
+| `MaxTunnelAge`         | Replaces each tunnel after between half and all of this time, gracefully. Default 0 (off). Minimum 10 s. See [Proxy reloads](#proxy-reloads).                    |
 | `CertExpiryWarning`    | How long before the worker certificate expires each dial logs a warning. Default 14 days. A negative value disables the warning.                                 |
 
 ### Pool API
@@ -451,12 +452,45 @@ backend app
     http-reuse always              # multiplex streams across workers
     retries 5
     retry-on all-retryable-errors  # swallow the brief idle-pool race
-    server workers rhttp@ idle-ping 20s
+    server workers rhttp@ idle-ping 20s pool-purge-delay 20d
 ```
 
 Requires HAProxy **≥ 3.4-dev10** for the
 [mux-h2 fix](https://github.com/haproxy/haproxy/commit/a0541f5d21) that
 keeps reverse H2 tunnels alive across stream lifecycles.
+
+### Idle tunnels
+
+Keep `pool-purge-delay` long on the `rhttp@` server line. With the default
+(5 s), HAProxy closes idle tunnels every 5 seconds. Requests that arrive
+before the workers redial get a 503. Never set it to 0: every request fails.
+
+### Proxy reloads
+
+Measured on HAProxy 3.6-dev0:
+
+- On a reload, the old HAProxy process closes its tunnels only when it exits.
+  It sends no `GOAWAY`.
+- The old process exits when its last request ends, on any frontend, or at
+  `hard-stop-after`.
+- The new process has no tunnels until then. Requests get a 503.
+
+With no request in flight, the gap is the redial time (milliseconds). With
+a long request in flight (SSE, WebSocket, large transfer), the gap lasts
+until that request ends.
+
+To bound the gap:
+
+1. Set `ServerOptions.MaxTunnelAge`, for example to 30 s.
+2. Keep `hard-stop-after` in the HAProxy `global` section.
+
+Each slot then replaces its tunnel after 15 to 30 s. It dials the new
+tunnel first. When that one is up, it sends `GOAWAY` on the old one and
+lets running requests finish. The first replaced tunnel reaches the new
+HAProxy process, so the gap ends within `MaxTunnelAge`. A request that
+HAProxy assigns to a tunnel at the instant it is retired can fail with a
+503, because HAProxy does not retry it. A long-running handler keeps its
+retired tunnel open until it returns.
 
 ## Tests
 
