@@ -43,8 +43,12 @@ func main() {
 	)
 	flag.Parse()
 
-	cert, err := tls.LoadX509KeyPair(*certPEM, *keyPEM)
-	if err != nil {
+	// Read per dial, so a renewed certificate is used on the next redial.
+	loadCert := func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+		cert, err := tls.LoadX509KeyPair(*certPEM, *keyPEM)
+		return &cert, err
+	}
+	if _, err := loadCert(nil); err != nil {
 		log.Fatalf("load worker cert: %v", err)
 	}
 
@@ -85,12 +89,12 @@ func main() {
 	})
 
 	pool, err := rhttp.NewConnectionPool(rhttp.ServerOptions{
-		Addr:          *addr,
-		SNIServerName: *sni,
-		TLSCert:       cert,
-		CACertPool:    caPool,
-		Handler:       mux,
-		NBConn:        *nbConn,
+		Addr:                 *addr,
+		SNIServerName:        *sni,
+		GetClientCertificate: loadCert,
+		CACertPool:           caPool,
+		Handler:              mux,
+		NBConn:               *nbConn,
 	})
 	if err != nil {
 		log.Fatalf("new pool: %v", err)

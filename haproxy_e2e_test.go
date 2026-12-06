@@ -421,6 +421,11 @@ func newCA(t *testing.T) *testCA {
 // HAProxy bind line); otherwise client-auth (used for the rhttp worker).
 func (c *testCA) issue(t *testing.T, host string, serverAuth bool) (certPEM, keyPEM []byte) {
 	t.Helper()
+	return c.issueUntil(t, host, serverAuth, time.Now().Add(30*24*time.Hour))
+}
+
+func (c *testCA) issueUntil(t *testing.T, host string, serverAuth bool, notAfter time.Time) (certPEM, keyPEM []byte) {
+	t.Helper()
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatalf("gen leaf key: %v", err)
@@ -433,7 +438,7 @@ func (c *testCA) issue(t *testing.T, host string, serverAuth bool) (certPEM, key
 		SerialNumber: big.NewInt(time.Now().UnixNano()),
 		Subject:      pkix.Name{CommonName: host},
 		NotBefore:    time.Now().Add(-time.Minute),
-		NotAfter:     time.Now().Add(24 * time.Hour),
+		NotAfter:     notAfter,
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{eku},
 		DNSNames:     []string{host, "localhost"},

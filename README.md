@@ -94,11 +94,14 @@ func main() {
 | ---------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `Addr`                 | `host:port` of the reverse-HTTP proxy. **Required.**                                                                                                              |
 | `Handler`              | `http.Handler` invoked for each incoming reverse request. **Required.**                                                                                           |
-| `TLSCert`              | Client certificate presented to the proxy (mTLS). **Required** — `NewConnectionPool` returns `ErrMTLSRequired` if absent.                                         |
+| `TLSCert`              | Client certificate presented to the proxy (mTLS). **Required** unless `GetClientCertificate` is set. `NewConnectionPool` returns `ErrMTLSRequired` if both are absent. |
 | `CACertPool`           | Roots used to verify the proxy's certificate. **Optional**: nil falls back to the host's system root CAs (correct for publicly-trusted proxy certs like LE).      |
 | `SNIServerName`        | TLS SNI / `ServerName` sent in ClientHello. **Optional**: empty lets `tls.Dial` auto-derive from the host part of `Addr`. Set explicitly when `Addr` is an IP, when the cert is for a different name than the dial host, or for multi-tenant SNI-cert selection. |
 | `NBConn`               | Number of parallel reverse connections to maintain. Default 1.                                                                                                    |
 | `MaxConcurrentStreams` | `SETTINGS_MAX_CONCURRENT_STREAMS` advertised per tunnel. Default 100.                                                                                             |
+| `GetClientCertificate` | Callback that supplies the client certificate on every dial. **Optional**: when set, `TLSCert` is not needed. See [Renewing the worker certificate](#renewing-the-worker-certificate). |
+| `VerifyConnection`     | Callback that runs after the standard verification of the proxy certificate. **Optional**. See [Restricting the proxy CA](#restricting-the-proxy-ca).            |
+| `CertExpiryWarning`    | How long before the worker certificate expires each dial logs a warning. Default 14 days. A negative value disables the warning.                                 |
 
 ### Pool API
 
@@ -280,7 +283,7 @@ sel := rhttp.ProxySelectorFunc(func(req *http.Request, workers []*rhttp.ProxyWor
 4. The library decodes HEADERS/DATA frames, builds a `*http.Request` with a per-request context, and dispatches to your `Handler`.
 5. The handler's writes are funnelled through a single dedicated writer goroutine per connection — so concurrent streams don't serialise on a write mutex.
 
-Idle connections are kept alive with PING frames (`pingInterval = 30s`, `pingTimeout = 15s`); when a tunnel that was up for at least 1 s drops, the slot redials at once, so a proxy reload costs only the redial time. A failed dial, or a tunnel that drops within 1 s, waits 1.0 to 1.5 s (jittered) before the next attempt. The peer's `SETTINGS_MAX_FRAME_SIZE`, `INITIAL_WINDOW_SIZE`, and `HEADER_TABLE_SIZE` are honored; out-of-spec values are rejected with `PROTOCOL_ERROR` / `FLOW_CONTROL_ERROR`.
+Idle connections are kept alive with PING frames (`pingInterval = 30s`, `pingTimeout = 15s`); when a tunnel that was up for at least 1 s drops, the slot redials at once, so a proxy reload costs only the redial time. A failed dial, or a tunnel that drops within 1 s, waits 1.0 to 1.5 s (jittered) before the next attempt and logs `rhttp: dial failed` once per distinct error. The peer's `SETTINGS_MAX_FRAME_SIZE`, `INITIAL_WINDOW_SIZE`, and `HEADER_TABLE_SIZE` are honored; out-of-spec values are rejected with `PROTOCOL_ERROR` / `FLOW_CONTROL_ERROR`.
 
 ## Certificates (mandatory mTLS)
 
@@ -363,6 +366,48 @@ bind 0.0.0.0:8443 ssl crt /etc/haproxy/server.pem \
 acl is_worker ssl_c_s_dn(CN) -m str worker.example
 tcp-request session attach-srv app/workers if is_worker
 tcp-request session reject unless is_worker
+```
+
+### Renewing the worker certificate
+
+`TLSCert` loads once. To use a renewed certificate without a restart:
+
+1. Set `ServerOptions.GetClientCertificate` to a function that loads the certificate.
+2. Replace the certificate and key files when you renew.
+
+```go
+GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+    cert, err := tls.LoadX509KeyPair("client.crt", "client.key")
+    return &cert, err
+},
+```
+
+The library calls the function on every dial. A renewed certificate takes
+effect on the next redial, for example after a proxy reload. The library
+does not close a running tunnel to switch certificates. When the function
+returns an error, the dial fails and the library retries after 1 to 1.5 s.
+
+### Expiry warning
+
+Each dial logs `rhttp: worker certificate expires soon` through `log/slog`
+when the certificate expires within `CertExpiryWarning` (default 14 days).
+The check runs only when a tunnel dials. A tunnel that never drops logs
+no further warning.
+
+### Restricting the proxy CA
+
+`CACertPool` nil accepts a proxy certificate from any system root CA.
+To accept only one public CA, add `VerifyConnection`. It runs after the
+standard verification. This example requires a certificate issued by
+Let's Encrypt:
+
+```go
+VerifyConnection: func(cs tls.ConnectionState) error {
+    if !slices.Contains(cs.PeerCertificates[0].Issuer.Organization, "Let's Encrypt") {
+        return errors.New("proxy certificate is not from Let's Encrypt")
+    }
+    return nil
+},
 ```
 
 ### Generating a tiny in-house PKI

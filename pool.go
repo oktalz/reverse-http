@@ -140,7 +140,7 @@ func validateOptions(opts *ServerOptions) error {
 	if opts.Handler == nil {
 		return errors.New("rhttp: ServerOptions.Handler is required")
 	}
-	if len(opts.TLSCert.Certificate) == 0 || opts.TLSCert.PrivateKey == nil {
+	if opts.GetClientCertificate == nil && (len(opts.TLSCert.Certificate) == 0 || opts.TLSCert.PrivateKey == nil) {
 		return ErrMTLSRequired
 	}
 	return nil

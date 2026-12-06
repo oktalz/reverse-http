@@ -3,6 +3,8 @@ package rhttp
 import (
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
+	"log/slog"
 	"math/rand/v2"
 	"net"
 	"net/http"
@@ -18,6 +20,14 @@ type ServerOptions struct {
 	TLSCert    tls.Certificate
 	Handler    http.Handler
 	CACertPool *x509.CertPool
+	// GetClientCertificate, when set, supplies the worker certificate on
+	// every dial and TLSCert is ignored. Use it to pick up a renewed
+	// certificate without a restart: it takes effect on the next redial.
+	GetClientCertificate func(*tls.CertificateRequestInfo) (*tls.Certificate, error)
+	// VerifyConnection, when set, runs after the standard verification of
+	// the proxy certificate. A non-nil error aborts the dial. Use it to
+	// restrict which CA may sign the proxy certificate.
+	VerifyConnection func(tls.ConnectionState) error
 	// SNIServerName is the Server Name Indication for TLS — the hostname
 	// the worker expects in the proxy's certificate. Optional: when empty,
 	// tls.Dial auto-derives it from the host part of Addr, which is the
@@ -30,6 +40,9 @@ type ServerOptions struct {
 	Addr string
 	// NBConn is the number of connections to establish.
 	NBConn int
+	// CertExpiryWarning is how long before the worker certificate expires
+	// each dial logs a warning. Zero means 14 days; negative disables.
+	CertExpiryWarning time.Duration
 	// MaxConcurrentStreams is the value advertised to the peer in
 	// SETTINGS_MAX_CONCURRENT_STREAMS — i.e. the cap on how many streams the
 	// peer can multiplex simultaneously on each tunnel. Zero means use the
@@ -62,6 +75,7 @@ type connection struct {
 func maintainConnection(opts ServerOptions, p *Pool) {
 	defer p.maintainers.Done()
 	once := &sync.Once{}
+	lastErr := ""
 	for {
 		select {
 		case <-p.shutdownCh:
@@ -72,7 +86,18 @@ func maintainConnection(opts ServerOptions, p *Pool) {
 			return
 		default:
 		}
-		readyAt, _ := dial(opts, p, once)
+		readyAt, err := dial(opts, p, once)
+		// One line per distinct failure, not one per retry.
+		if err == nil || !readyAt.IsZero() {
+			lastErr = ""
+		} else if err.Error() != lastErr {
+			lastErr = err.Error()
+			select {
+			case <-p.shutdownCh:
+			default:
+				slog.Warn("rhttp: dial failed", "addr", opts.Addr, "err", err)
+			}
+		}
 		delay := redialDelay(readyAt, time.Now(), rand.N(500*time.Millisecond))
 		if delay == 0 {
 			continue
@@ -102,11 +127,23 @@ func redialDelay(readyAt, now time.Time, jitter time.Duration) time.Duration {
 // Always over TLS with ALPN h2 and a client certificate.
 func dial(opts ServerOptions, p *Pool, once *sync.Once) (readyAt time.Time, err error) {
 	conf := &tls.Config{
-		RootCAs:      opts.CACertPool,
-		NextProtos:   []string{"h2"},
-		ServerName:   opts.SNIServerName,
-		Certificates: []tls.Certificate{opts.TLSCert},
-		MinVersion:   tls.VersionTLS12,
+		RootCAs:          opts.CACertPool,
+		NextProtos:       []string{"h2"},
+		ServerName:       opts.SNIServerName,
+		MinVersion:       tls.VersionTLS12,
+		VerifyConnection: opts.VerifyConnection,
+	}
+	if opts.GetClientCertificate != nil {
+		conf.GetClientCertificate = func(info *tls.CertificateRequestInfo) (*tls.Certificate, error) {
+			cert, err := opts.GetClientCertificate(info)
+			// crypto/tls dereferences the result without a nil check.
+			if err == nil && cert == nil {
+				err = errors.New("rhttp: GetClientCertificate returned no certificate")
+			}
+			return cert, err
+		}
+	} else {
+		conf.Certificates = []tls.Certificate{opts.TLSCert}
 	}
 	tlsConn, err := tls.Dial("tcp", opts.Addr, conf)
 	if err != nil {
@@ -115,9 +152,13 @@ func dial(opts ServerOptions, p *Pool, once *sync.Once) (readyAt time.Time, err 
 	if err := tlsConn.Handshake(); err != nil {
 		return time.Time{}, err
 	}
-	if state := tlsConn.ConnectionState(); state.NegotiatedProtocol != "h2" {
+	state := tlsConn.ConnectionState()
+	if state.NegotiatedProtocol != "h2" {
 		_ = tlsConn.Close()
 		return time.Time{}, h2.ErrALPN
+	}
+	if notAfter, warn := certExpiryWarning(state, opts.CertExpiryWarning, time.Now()); warn {
+		slog.Warn("rhttp: worker certificate expires soon", "not_after", notAfter, "addr", opts.Addr)
 	}
 
 	// Disable Nagle on the underlying TCP socket. HTTP/2 emits small framed

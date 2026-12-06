@@ -38,6 +38,8 @@ func TestRedialDelay(t *testing.T) {
 // redialPeer accepts tunnels, sends SETTINGS, holds each for hold, then closes.
 type redialPeer struct {
 	opts ServerOptions
+	ca   *testCA
+	cns  []string // client certificate CN per accepted tunnel
 
 	mu      sync.Mutex
 	accepts []time.Time
@@ -77,7 +79,7 @@ func newRedialPeer(t *testing.T, hold time.Duration) *redialPeer {
 	}
 	t.Cleanup(func() { _ = ln.Close() })
 
-	rp := &redialPeer{opts: ServerOptions{
+	rp := &redialPeer{ca: ca, opts: ServerOptions{
 		Addr:       ln.Addr().String(),
 		TLSCert:    workerCert,
 		CACertPool: roots,
@@ -98,6 +100,7 @@ func newRedialPeer(t *testing.T, hold time.Duration) *redialPeer {
 				}
 				rp.mu.Lock()
 				rp.accepts = append(rp.accepts, time.Now())
+				rp.cns = append(rp.cns, tc.ConnectionState().PeerCertificates[0].Subject.CommonName)
 				rp.mu.Unlock()
 				fr := http2.NewFramer(c, c)
 				_ = fr.WriteSettings()
