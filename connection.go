@@ -159,12 +159,10 @@ func dial(opts ServerOptions, p *Pool, once *sync.Once) (readyAt time.Time, err 
 		// slot dials a replacement immediately, so pool capacity doesn't dip
 		// for the length of the drain. The reaper counts as a maintainer so
 		// Pool.Shutdown still waits for (and can wake) the draining conn.
-		p.maintainers.Add(1)
-		go func() {
-			defer p.maintainers.Done()
+		p.maintainers.Go(func() {
 			<-errCh
 			p.deregisterConn(conn)
-		}()
+		})
 		return readyAt, nil
 	}
 }

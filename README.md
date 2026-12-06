@@ -26,7 +26,7 @@ Module: `github.com/oktalz/reverse-http`
 go get github.com/oktalz/reverse-http
 ```
 
-Requires Go 1.25+.
+Requires Go 1.27+.
 
 ## Worker usage
 
